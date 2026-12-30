@@ -55,9 +55,9 @@
 |---|---|
 | 系统 | Windows 11 x64 |
 | QQNT | 9.9.36-53644 |
-| LiteLoaderQQNT | 5.2.1（MrNya907 的社区维护 fork） |
+| LiteLoaderQQNT | [5.2.1](https://github.com/MrNya907/LiteLoaderQQNT/releases/tag/5.2.1)（[MrNya907 的社区维护 fork](https://github.com/MrNya907/LiteLoaderQQNT)） |
 
-LiteLoaderQQNT 原仓库 `LiteLoaderQQNT/LiteLoaderQQNT` 已归档，最后发布是 1.4.1；当前适配新版 QQNT 的 5.2.1 来自 `MrNya907/LiteLoaderQQNT`。它的安装方式、文件校验处理与插件数据目录设置请以该 fork 的说明为准。本插件不包含 LiteLoaderQQNT 本体，也不代替它绕过 QQ 的文件校验。
+[LiteLoaderQQNT 原仓库](https://github.com/LiteLoaderQQNT/LiteLoaderQQNT)已归档，最后发布是 1.4.1；当前适配新版 QQNT 的 [5.2.1](https://github.com/MrNya907/LiteLoaderQQNT/releases/tag/5.2.1) 来自 [MrNya907 的社区维护 fork](https://github.com/MrNya907/LiteLoaderQQNT)。它的安装方式、文件校验处理与插件数据目录设置请以该 fork 的说明为准。本插件不包含 LiteLoaderQQNT 本体，也不代替它绕过 QQ 的文件校验。
 
 其他 QQNT 版本和 Linux / macOS 未验证。插件只声明了 `win32`，因为目前只在 Windows 上实测过。
 
