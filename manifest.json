@@ -1,0 +1,32 @@
+{
+  "manifest_version": 4,
+  "type": "extension",
+  "name": "QQ Lazy Media",
+  "slug": "qq_lazy_media",
+  "description": "QQ 图片按需加载：仅当前群自动加载 / 仅缩略图 / 严格拦截，带设置界面与跨重启历史累计。",
+  "version": "1.2.1",
+  "icon": "./assets/icon.svg",
+  "thumb": "./assets/icon.svg",
+  "authors": [
+    {
+      "name": "蓝月",
+      "link": "https://github.com/wg96644364"
+    }
+  ],
+  "platform": [
+    "win32"
+  ],
+  "repository": {
+    "repo": "wg96644364/qq_lazy_media",
+    "branch": "main",
+    "release": {
+      "tag": "v1.2.1",
+      "file": "qq_lazy_media-v1.2.1.zip"
+    }
+  },
+  "injects": {
+    "main": "./main.js",
+    "preload": "./preload.js",
+    "renderer": "./renderer.js"
+  }
+}
