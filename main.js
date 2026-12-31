@@ -1,4 +1,4 @@
-// qq_lazy_media v1.2.1
+// qq_lazy_media v1.3.1
 // QQNT rich-media lazy-loading controller (LiteLoaderQQNT, main process).
 // v1.1.0: adds the in-QQ settings view (renderer.js + preload.js) and a small
 // state IPC for it; decision logic is unchanged from v1.0.0.
@@ -7,6 +7,20 @@
 // On first upgrade it backfills lifetime totals from the existing plugin log.
 // v1.2.1: settings copy now says simply "历史累计" (the private nickname stays out
 // of the plugin UI); no behavior or data-format change.
+// v1.3.0: version-tolerant normalization and diagnostics. QQ's private IPC is
+// parsed by field shape, never by QQ version number: recognized trigger /
+// chatType / downloadType values drive decisions as before, while missing or
+// unrecognized values fail open and are counted in stats.diag (and logged once
+// per affected request). Unknown downloadType is no longer treated as an
+// original in thumb-based modes. Config and history.json formats are unchanged.
+// v1.3.1: (1) viewer-open association. Double-clicking a thumbnail emits
+// openMediaViewer (BusinessApi) just before QQ's triggerType=1 original request
+// and its triggerType=0 follow-up. The selected item is remembered briefly; if
+// normal policy would block that first auto original, it is allowed as the
+// user's manual view ("viewer-open", counted once) and the immediate
+// triggerType=0 follow-up is passed through without a second count.
+// (2) Lifetime diagnostics ledger in diag.json + redacted export for support.
+// (3) Maintenance IPC: clear logs, reset history totals. Schema stayed 1.
 //
 // Modes (config.json -> "mode", hot-reloaded by mtime, no QQ restart needed):
 //   off           观察/关闭：全部放行，只记日志
@@ -25,14 +39,19 @@
 const fs = require("fs");
 const path = require("path");
 
-const VERSION = "1.2.1";
+const VERSION = "1.3.1";
 const PROFILE = process.env.LITELOADERQQNT_PROFILE || "";
 const DATA_DIR = PROFILE ? path.join(PROFILE, "data", "qq_lazy_media") : path.join(__dirname, "data");
 const CONFIG_FILE = path.join(DATA_DIR, "config.json");
 const LOG_FILE = path.join(DATA_DIR, "qq_lazy_media.log");
 const HISTORY_FILE = path.join(DATA_DIR, "history.json");
+const DIAG_FILE = path.join(DATA_DIR, "diag.json");
 const LOG_MAX_BYTES = 2 * 1024 * 1024;
 const FALLBACK_ACTIVE_MS = 5000;
+// openMediaViewer -> first auto original request arrived after ~46 ms in the
+// probe trace; the viewer's own triggerType=0 request followed ~0.7-1.0 s later.
+const VIEWER_TTL_MS = 4000;
+const VIEWER_FOLLOWUP_MS = 5000;
 
 const DEFAULT_CONFIG = { mode: "follow_thumb", log: true };
 
@@ -134,6 +153,98 @@ function saveConfigFromUI(next) {
   }
 }
 
+// ---------------------------------------------------------------- normalization
+// QQ's private IPC is version-dependent. Everything below is normalized by
+// field shape (never by QQ version number). Missing or unrecognized values
+// become "unknown" and are counted in stats.diag; policy stays fail-open.
+
+function readFirst(obj, names) {
+  if (!obj || typeof obj !== "object") return undefined;
+  for (const name of names) {
+    const v = obj[name];
+    if (v !== undefined && v !== null) return v;
+  }
+  return undefined;
+}
+
+function toNumberOrNull(v) {
+  if (v === undefined || v === null) return null;
+  if (typeof v === "string" && v.trim() === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function textOrEmpty(v) {
+  if (v === undefined || v === null) return "";
+  if (typeof v === "string") return v;
+  if (typeof v === "number" || typeof v === "boolean") return String(v);
+  return "";
+}
+
+function rawText(v) {
+  if (v === undefined) return "undefined";
+  if (v === null) return "null";
+  return String(v);
+}
+
+function logNum(raw, num) {
+  return num === null ? rawText(raw) : String(num);
+}
+
+function payloadFirst(req) {
+  const p = req && req.payload;
+  if (Array.isArray(p)) return p[0];
+  return p;
+}
+
+function classifyDownload(g) {
+  const rawTrigger = readFirst(g, ["triggerType", "trigger_type"]);
+  const triggerNum = toNumberOrNull(rawTrigger);
+  let trigger = "unknown";
+  if (triggerNum === 0) trigger = "manual";
+  else if (triggerNum === 1) trigger = "auto";
+
+  const rawChat = readFirst(g, ["chatType", "chat_type"]);
+  const chatNum = toNumberOrNull(rawChat);
+  let chatKind = "unknown";
+  if (chatNum === 2) chatKind = "group";
+  else if (chatNum === 1) chatKind = "private";
+
+  const rawDl = readFirst(g, ["downloadType", "download_type"]);
+  const dlNum = toNumberOrNull(rawDl);
+  let mediaKind = "unknown";
+  if (dlNum === 1) mediaKind = "original";
+  else if (dlNum === 2) mediaKind = "thumbnail";
+
+  const rawDownSrc = readFirst(g, ["downSourceType", "down_source_type"]);
+  const downSrcNum = toNumberOrNull(rawDownSrc);
+
+  return {
+    trigger, triggerNum, rawTrigger,
+    chatKind, chatNum, rawChat,
+    mediaKind, dlNum, rawDl,
+    downSrcNum, rawDownSrc,
+    peer: textOrEmpty(readFirst(g, ["peerUid", "peer_uid"])),
+    msgId: textOrEmpty(readFirst(g, ["msgId", "msg_id"])),
+    elementId: textOrEmpty(readFirst(g, ["elementId", "element_id"])),
+    filePath: textOrEmpty(readFirst(g, ["filePath", "file_path"])),
+    unknownTrigger: trigger === "unknown" ? rawText(rawTrigger) : "",
+    unknownChat: chatKind === "unknown" ? rawText(rawChat) : "",
+    unknownMedia: mediaKind === "unknown" ? rawText(rawDl) : "",
+  };
+}
+
+function commandAction(cmd) {
+  const s = String(cmd || "");
+  const slash = s.lastIndexOf("/");
+  const base = (slash >= 0 ? s.slice(slash + 1) : s).toLowerCase();
+  if (base === "enterorexitaio") return "aio";
+  if (base === "changerecentcontacpeeruid" || base === "changerecentcontactpeeruid") return "recent";
+  if (base === "downloadrichmedia") return "download";
+  if (base === "openmediaviewer") return "viewer";
+  return "";
+}
+
 // ---------------------------------------------------------------- active chat state
 
 // channel -> { peer, chatType, at }
@@ -170,68 +281,192 @@ function getActive(channel) {
 }
 
 function handleAio(req, channel) {
-  const p0 = req.payload && req.payload[0];
-  const list = p0 && p0.info_list;
-  if (!Array.isArray(list)) return;
+  const p0 = payloadFirst(req);
+  const list = readFirst(p0, ["info_list", "infoList"]);
+  if (!Array.isArray(list)) {
+    bumpDiag("aioMalformed", "reason=info-list-missing");
+    log("DIAG aio-malformed reason=info-list-missing");
+    return;
+  }
   for (const it of list) {
-    if (!it) continue;
-    const peerObj = it.peer || {};
-    const peer = String(peerObj.peerUid || "");
-    const opt = Number(it.option);
-    if (!peer) continue;
-    if (opt === 1) setActive(channel, peer, peerObj.chatType, "enterOrExitAio:1");
+    if (!it || typeof it !== "object") {
+      bumpDiag("aioMalformed", "reason=item-not-object");
+      log("DIAG aio-malformed reason=item-not-object");
+      continue;
+    }
+    const peerObj = readFirst(it, ["peer"]);
+    const peerRaw = peerObj && typeof peerObj === "object"
+      ? readFirst(peerObj, ["peerUid", "peer_uid", "uid"])
+      : readFirst(it, ["peerUid", "peer_uid"]);
+    const peer = textOrEmpty(peerRaw);
+    const chatRaw = peerObj && typeof peerObj === "object"
+      ? readFirst(peerObj, ["chatType", "chat_type"])
+      : undefined;
+    const chatType = toNumberOrNull(chatRaw !== undefined ? chatRaw : readFirst(it, ["chatType", "chat_type"]));
+    const optionRaw = readFirst(it, ["option"]);
+    const opt = toNumberOrNull(optionRaw);
+    if (!peer) {
+      bumpDiag("aioMalformed", "reason=peer-missing option=" + rawText(optionRaw));
+      log("DIAG aio-malformed reason=peer-missing option=" + rawText(optionRaw));
+      continue;
+    }
+    if (opt === 1) setActive(channel, peer, chatType, "enterOrExitAio:1");
     else if (opt === 2) clearActive(channel, peer, "enterOrExitAio:2");
-    else log("AIO unknown option=" + it.option + " peer=" + peer);
+    else {
+      bumpDiag("aioUnknownOption", "option=" + rawText(optionRaw));
+      log("AIO unknown option=" + rawText(optionRaw) + " peer=" + peer);
+    }
   }
 }
 
 function handleRecent(req, channel) {
-  const p0 = req.payload && req.payload[0];
-  const peer = p0 && p0.peerUid != null ? String(p0.peerUid) : "";
-  if (peer) setActive(channel, peer, null, "changeRecentContacPeerUid");
+  const p0 = payloadFirst(req);
+  const peer = textOrEmpty(readFirst(p0, ["peerUid", "peer_uid"]));
+  if (peer) {
+    setActive(channel, peer, null, "changeRecentContacPeerUid");
+    return;
+  }
+  bumpDiag("recentMalformed", "reason=peer-missing");
+  log("DIAG recent-malformed reason=peer-missing");
 }
 
 // ---------------------------------------------------------------- decision
 
-function decide(g, channel) {
+function decide(norm, channel) {
   const c = loadConfig(false);
   const mode = c.mode;
-  const trigger = Number(g.triggerType);
-  const chatType = Number(g.chatType);
-  const dlType = Number(g.downloadType);
-  const peer = String(g.peerUid == null ? "" : g.peerUid);
 
   if (mode === "off") return { allow: true, why: "off" };
-  if (trigger === 0) return { allow: true, why: "manual" };
-  if (trigger !== 1) return { allow: true, why: "unknown-trigger-" + g.triggerType };
-  if (chatType !== 2) return { allow: true, why: "not-group-chatType-" + g.chatType };
+  if (norm.trigger === "manual") return { allow: true, why: "manual" };
+  if (norm.trigger !== "auto") return { allow: true, why: "unknown-trigger-" + norm.unknownTrigger };
+  if (norm.chatKind !== "group") {
+    if (norm.chatKind === "private") return { allow: true, why: "not-group-chatType-" + norm.chatNum };
+    return { allow: true, why: "unknown-chatType-" + norm.unknownChat };
+  }
   // From here on: group chat, automatic preload / download (triggerType=1, chatType=2)
 
   if (mode === "strict") return { allow: false, why: "strict-block-auto" };
 
   if (mode === "thumb") {
-    if (dlType === 2) return { allow: true, why: "thumb-auto-allowed" };
-    return { allow: false, why: "thumb-block-original" };
+    if (norm.mediaKind === "thumbnail") return { allow: true, why: "thumb-auto-allowed" };
+    if (norm.mediaKind === "original") return { allow: false, why: "thumb-block-original" };
+    return { allow: true, why: "thumb-unknown-downloadType-" + norm.unknownMedia };
   }
 
   // follow / follow_thumb: only the currently active chat may auto-load
   const act = getActive(channel);
-  if (!act || act.peer !== peer) {
+  if (!act || act.peer !== norm.peer) {
     return { allow: false, why: "follow-block-not-current" + (act ? " active=" + act.peer : " active=none") };
   }
-  if (mode === "follow_thumb" && dlType !== 2) {
-    return { allow: false, why: "follow_thumb-block-original" };
+  if (mode === "follow_thumb") {
+    if (norm.mediaKind === "thumbnail") return { allow: true, why: "follow_thumb-current-thumb" };
+    if (norm.mediaKind === "original") return { allow: false, why: "follow_thumb-block-original" };
+    return { allow: true, why: "follow_thumb-unknown-downloadType-" + norm.unknownMedia };
   }
-  return { allow: true, why: mode === "follow_thumb" ? "follow_thumb-current-thumb" : "follow-auto-current" };
+  return { allow: true, why: "follow-auto-current" };
 }
 
 // ---------------------------------------------------------------- IPC tap
 
 function kindOf(g) {
-  const p = String(g.filePath || "");
+  const p = String(readFirst(g, ["filePath", "file_path"]) || "");
   if (/[\\/]nt_data[\\/]Emoji[\\/]/i.test(p)) return "emoji";
   if (/[\\/]nt_data[\\/]Pic[\\/]/i.test(p)) return "pic";
   return "other";
+}
+
+// ---------------------------------------------------------------- viewer-open association (v1.3.1)
+// Probe trace (2026-12-30, QQ 9.9.25 and 9.9.38):
+//   openMediaViewer {index, mediaList:[{context:{peerUid,msgId,elementId,...}}]}
+//   +46 ms  downloadRichMedia triggerType=1 downloadType=1 (same msg/element)
+//   +~0.97s downloadRichMedia triggerType=0 downloadType=1 (same msg/element)
+// The first one is what the user's click caused, not an automatic preload. When
+// the ordinary policy would block it we allow it as the user's manual view and
+// mark the ledger once; the immediate triggerType=0 follow-up is passed through
+// untouched (it is QQ's own request) but not counted a second time.
+
+const viewerPending = new Map(); // key -> { at, followUntil, counted, chatType, channel }
+
+function viewerKeyOf(peer, msgId, elementId) {
+  if (!peer || !msgId || !elementId) return "";
+  return peer + "|" + msgId + "|" + elementId;
+}
+
+function pruneViewer(now) {
+  for (const [key, rec] of viewerPending) {
+    if (now - rec.at > VIEWER_TTL_MS && (!rec.followUntil || now > rec.followUntil)) viewerPending.delete(key);
+  }
+}
+
+function handleViewer(req, channel) {
+  const p0 = payloadFirst(req);
+  const list = p0 && typeof p0 === "object" ? readFirst(p0, ["mediaList", "media_list"]) : undefined;
+  if (!Array.isArray(list) || !list.length) {
+    bumpDiag("viewerMalformed", "reason=media-list-missing");
+    log("DIAG viewer-malformed reason=media-list-missing");
+    return;
+  }
+  let idx = toNumberOrNull(readFirst(p0, ["index"]));
+  if (idx === null || idx < 0 || idx >= list.length || Math.floor(idx) !== idx) idx = 0;
+  const item = list[idx];
+  if (!item || typeof item !== "object") {
+    bumpDiag("viewerMalformed", "reason=item-not-object index=" + idx);
+    log("DIAG viewer-malformed reason=item-not-object index=" + idx);
+    return;
+  }
+  const ctx = readFirst(item, ["context"]);
+  if (!ctx || typeof ctx !== "object") {
+    bumpDiag("viewerMalformed", "reason=context-missing");
+    log("DIAG viewer-malformed reason=context-missing");
+    return;
+  }
+  const peer = textOrEmpty(readFirst(ctx, ["peerUid", "peer_uid"]));
+  const msgId = textOrEmpty(readFirst(ctx, ["msgId", "msg_id"]));
+  const elementId = textOrEmpty(readFirst(ctx, ["elementId", "element_id"]));
+  const chatType = toNumberOrNull(readFirst(ctx, ["chatType", "chat_type"]));
+  const key = viewerKeyOf(peer, msgId, elementId);
+  if (!key) {
+    bumpDiag("viewerMalformed", "reason=context-fields-missing");
+    log("DIAG viewer-malformed reason=context-fields-missing");
+    return;
+  }
+  const now = Date.now();
+  pruneViewer(now);
+  viewerPending.set(key, { at: now, followUntil: 0, counted: false, chatType, channel });
+  log("VIEWER open peer=" + peer + " msg=" + msgId + " elem=" + elementId +
+    " chatType=" + (chatType === null ? "null" : chatType));
+}
+
+// Only consulted for original-media requests. Returns:
+//   { action: "open" }     -> allow as viewer-open manual view, count once
+//   { action: "followup" } -> allow the same view's triggerType=0, do not count
+//   null                   -> ordinary policy applies untouched
+function matchViewer(norm, baseDecision) {
+  if (norm.mediaKind !== "original") return null;
+  const key = viewerKeyOf(norm.peer, norm.msgId, norm.elementId);
+  if (!key) return null;
+  const rec = viewerPending.get(key);
+  if (!rec) return null;
+  const now = Date.now();
+
+  if (norm.trigger === "auto") {
+    if (now - rec.at > VIEWER_TTL_MS) {
+      if (!rec.followUntil || now > rec.followUntil) viewerPending.delete(key);
+      return null;
+    }
+    // If normal policy already allows it (off / follow in current chat), keep
+    // that decision and its normal counting; nothing was mis-counted.
+    if (baseDecision.allow || rec.counted) return null;
+    rec.counted = true;
+    rec.followUntil = now + VIEWER_FOLLOWUP_MS;
+    log("VIEWER matched msg=" + norm.msgId + " elem=" + norm.elementId + " -> allow as manual view");
+    return { action: "open" };
+  }
+
+  if (norm.trigger === "manual" && rec.counted && rec.followUntil && now <= rec.followUntil) {
+    return { action: "followup" };
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------- history ledger (v1.2.0)
@@ -369,7 +604,7 @@ function initHistory() {
   saveHistory();
 }
 
-function recordHistory(d, kind, g) {
+function recordHistory(d, kind, norm, countAsManual) {
   if (!history) return;
   const now = Date.now();
   if (!history.since) history.since = now;
@@ -379,18 +614,140 @@ function recordHistory(d, kind, g) {
     history.blocked++;
     const k = (kind === "pic" || kind === "emoji" || kind === "other") ? kind : "other";
     history.blockedKind[k]++;
-    const dl = Number(g.downloadType);
+    const dl = norm.dlNum;
     if (dl === 1) history.blockedDl["1"]++;
     else if (dl === 2) history.blockedDl["2"]++;
     else history.blockedDl.other++;
   }
-  if (Number(g.triggerType) === 0) history.manual++;
+  if (countAsManual) history.manual++;
   saveHistory();
 }
 
 // ---------------------------------------------------------------- settings IPC
 
-const stats = { since: Date.now(), allowed: 0, blocked: 0, manual: 0, byReason: Object.create(null), last: null };
+const DIAG_KEYS = [
+  "unknownTrigger", "unknownChatType", "unknownDownloadType",
+  "aioUnknownOption", "aioMalformed", "recentMalformed",
+  "viewerMalformed", "noGetReq", "handleErrors",
+];
+
+function emptyDiag() {
+  const d = {};
+  for (const k of DIAG_KEYS) d[k] = 0;
+  return d;
+}
+
+// Lifetime diagnostics ledger (v1.3.1). Kept in its own diag.json so the
+// history.json schema stays 1 and clearing history does not wipe diagnostics.
+const DIAG_SCHEMA = 1;
+let diagLifetime = null;
+let diagSaveError = "";
+
+function emptyDiagLedger() {
+  return { schema: DIAG_SCHEMA, since: 0, updatedAt: 0, counts: emptyDiag(), last: null };
+}
+
+function clipText(v, maxLen) {
+  return String(v == null ? "" : v).slice(0, maxLen);
+}
+
+function normalizeDiagLedger(o) {
+  const d = emptyDiagLedger();
+  if (!o || typeof o !== "object") return d;
+  d.since = count(o.since);
+  d.updatedAt = count(o.updatedAt);
+  const c = o.counts && typeof o.counts === "object" ? o.counts : {};
+  for (const k of DIAG_KEYS) d.counts[k] = count(c[k]);
+  if (o.last && typeof o.last === "object") {
+    d.last = {
+      at: count(o.last.at),
+      key: DIAG_KEYS.includes(o.last.key) ? o.last.key : "other",
+      detail: clipText(o.last.detail, 120),
+    };
+  }
+  return d;
+}
+
+function copyDiagLedger(d) {
+  if (!d) return null;
+  return {
+    schema: d.schema,
+    since: d.since,
+    updatedAt: d.updatedAt,
+    counts: Object.assign({}, d.counts),
+    last: d.last ? { at: d.last.at, key: d.last.key, detail: d.last.detail } : null,
+  };
+}
+
+function saveDiagLedger() {
+  if (!diagLifetime) return;
+  try {
+    const text = JSON.stringify(diagLifetime, null, 2) + "\r\n";
+    const tmp = DIAG_FILE + ".tmp";
+    fs.writeFileSync(tmp, text, "utf8");
+    try {
+      fs.renameSync(tmp, DIAG_FILE);
+    } catch (e) {
+      try { fs.unlinkSync(tmp); } catch (_) {}
+      fs.writeFileSync(DIAG_FILE, text, "utf8");
+    }
+    diagSaveError = "";
+  } catch (e) {
+    const msg = "DIAG save failed: " + e.message;
+    if (msg !== diagSaveError) { diagSaveError = msg; log(msg); }
+  }
+}
+
+function initDiagLedger() {
+  if (fs.existsSync(DIAG_FILE)) {
+    try {
+      const raw = fs.readFileSync(DIAG_FILE, "utf8").replace(/^\uFEFF/, "");
+      diagLifetime = normalizeDiagLedger(JSON.parse(raw));
+      return;
+    } catch (e) {
+      log("DIAG read failed: " + e.message + " — starting a fresh lifetime ledger");
+    }
+  }
+  diagLifetime = emptyDiagLedger();
+  saveDiagLedger();
+}
+
+const stats = {
+  since: Date.now(), allowed: 0, blocked: 0, manual: 0,
+  byReason: Object.create(null), last: null, diag: emptyDiag(),
+};
+
+function bumpDiag(key, detail) {
+  if (stats && stats.diag && typeof stats.diag[key] === "number") stats.diag[key]++;
+  if (diagLifetime && typeof diagLifetime.counts[key] === "number") {
+    const now = Date.now();
+    if (!diagLifetime.since) diagLifetime.since = now;
+    diagLifetime.updatedAt = now;
+    diagLifetime.counts[key]++;
+    diagLifetime.last = { at: now, key, detail: clipText(detail == null ? key : detail, 120) };
+    saveDiagLedger();
+  }
+}
+
+function noteDownloadDiagnostics(norm) {
+  const issues = [];
+  if (norm.trigger === "unknown") {
+    bumpDiag("unknownTrigger", "raw=" + norm.unknownTrigger);
+    issues.push("unknown-trigger raw=" + norm.unknownTrigger);
+  }
+  if (norm.chatKind === "unknown") {
+    bumpDiag("unknownChatType", "raw=" + norm.unknownChat);
+    issues.push("unknown-chatType raw=" + norm.unknownChat);
+  }
+  if (norm.mediaKind === "unknown") {
+    bumpDiag("unknownDownloadType", "raw=" + norm.unknownMedia);
+    issues.push("unknown-downloadType raw=" + norm.unknownMedia);
+  }
+  if (issues.length) {
+    log("DIAG " + issues.join(" | ") + " peer=" + norm.peer +
+      " msg=" + norm.msgId + " elem=" + norm.elementId);
+  }
+}
 
 function getState() {
   loadConfig(false);
@@ -415,9 +772,76 @@ function getState() {
       manual: stats.manual,
       byReason: Object.assign({}, stats.byReason),
       last: stats.last ? Object.assign({}, stats.last) : null,
+      diag: Object.assign({}, stats.diag),
     },
+    diagLifetime: copyDiagLedger(diagLifetime),
     history: copyHistory(history),
   };
+}
+
+// Redacted export for support requests. Nothing here may carry peer ids,
+// message/element ids, file names/paths or the data directory.
+function exportSafeToken(raw) {
+  const s = String(raw == null ? "" : raw);
+  return /^[A-Za-z0-9_.+=-]{1,24}$/.test(s) ? s : "<redacted>";
+}
+
+function exportSafeReason(why) {
+  let s = String(why == null ? "" : why);
+  s = s.replace(/\bactive=[^\s]+/g, "active=<redacted>");
+  const m = /^(unknown-trigger|unknown-chatType|unknown-downloadType|thumb-unknown-downloadType|follow_thumb-unknown-downloadType)-(.+)$/.exec(s);
+  if (m) s = m[1] + "-" + exportSafeToken(m[2]);
+  return clipText(s, 80);
+}
+
+function exportSafeDetail(raw) {
+  const s = String(raw == null ? "" : raw);
+  // Detail is generated by this plugin: "raw=<token>", "option=<token>",
+  // "reason=...", "cmdType=..." or "handle: <error text>". Anything with a
+  // slash, backslash, long id-like run or unexpected shape is withheld.
+  if (/\d{8,}/.test(s) || /[\\/]/.test(s)) return "<redacted>";
+  return /^[A-Za-z0-9_.:=+ -]{0,80}$/.test(s) ? s : "<redacted>";
+}
+
+function buildDiagExport() {
+  loadConfig(false);
+  const d = diagLifetime || emptyDiagLedger();
+  const byReason = {};
+  for (const [why, n] of Object.entries(stats.byReason)) {
+    const key = exportSafeReason(why);
+    byReason[key] = (byReason[key] || 0) + n;
+  }
+  const report = {
+    tool: "qq_lazy_media",
+    version: VERSION,
+    generatedAt: new Date().toISOString(),
+    runtime: {
+      platform: process.platform,
+      electron: process.versions.electron || null,
+      node: process.versions.node || null,
+    },
+    mode: cfg.mode,
+    log: cfg.log,
+    session: {
+      since: stats.since,
+      allowed: stats.allowed,
+      blocked: stats.blocked,
+      manual: stats.manual,
+      byReason,
+      diag: Object.assign({}, stats.diag),
+    },
+    history: copyHistory(history),
+    diagLifetime: {
+      schema: d.schema,
+      since: d.since,
+      updatedAt: d.updatedAt,
+      counts: Object.assign({}, d.counts),
+      last: d.last ? { at: d.last.at, key: d.last.key, detail: exportSafeDetail(d.last.detail) } : null,
+    },
+    redacted: ["dataDir", "peer", "msgId", "elementId", "msg", "elem", "filePath", "fileName", "last.base", "last.peer"],
+  };
+  return "=== qq_lazy_media diagnostic report (redacted) ===\r\n" +
+    JSON.stringify(report, null, 2).replace(/\n/g, "\r\n") + "\r\n";
 }
 
 function registerSettingsIpc(ipcMain) {
@@ -435,6 +859,36 @@ function registerSettingsIpc(ipcMain) {
       const res = saveConfigFromUI({ mode: cfg.mode, log: !!enabled });
       return Object.assign(getState(), res);
     },
+    "qq_lazy_media:export-diag": () => {
+      try {
+        return { ok: true, text: buildDiagExport() };
+      } catch (e) {
+        return { ok: false, error: e.message };
+      }
+    },
+    "qq_lazy_media:clear-logs": () => {
+      try {
+        let removed = 0;
+        for (const f of [LOG_FILE + ".1", LOG_FILE]) {
+          try { if (fs.existsSync(f)) { fs.unlinkSync(f); removed++; } } catch (e) {}
+        }
+        if (cfg.log) log("LOGS cleared from settings files=" + removed);
+        return Object.assign(getState(), { ok: true, removed });
+      } catch (e) {
+        return Object.assign(getState(), { ok: false, error: e.message });
+      }
+    },
+    "qq_lazy_media:reset-history": () => {
+      try {
+        history = emptyHistory();
+        saveHistory();
+        if (cfg.log) log("HISTORY reset from settings");
+        if (historyError) return Object.assign(getState(), { ok: false, error: historyError });
+        return Object.assign(getState(), { ok: true });
+      } catch (e) {
+        return Object.assign(getState(), { ok: false, error: e.message });
+      }
+    },
   };
   for (const ch of Object.keys(handlers)) {
     try { ipcMain.handle(ch, handlers[ch]); } catch (e) { log("register " + ch + " failed: " + e.message); }
@@ -442,8 +896,6 @@ function registerSettingsIpc(ipcMain) {
 }
 
 function handle(channel, args) {
-  if (typeof channel !== "string") return true;
-  if (!(channel.startsWith("RM_IPCFROM_RENDERER") || channel.startsWith("ns-"))) return true;
   // Electron calls ipcMain.emit(channel, event, ...sentArgs)
   const sent = args.slice(1);
   let req = null;
@@ -451,34 +903,63 @@ function handle(channel, args) {
     if (a && typeof a === "object" && typeof a.cmdName === "string") { req = a; break; }
   }
   if (!req) return true;
-  const cmd = req.cmdName;
+  const action = commandAction(req.cmdName);
+  if (!action) return true;
 
-  if (cmd === "nodeIKernelMsgService/enterOrExitAio") { handleAio(req, channel); return true; }
-  if (cmd === "changeRecentContacPeerUid") { handleRecent(req, channel); return true; }
-  if (cmd !== "nodeIKernelMsgService/downloadRichMedia") return true;
+  if (action === "aio") { handleAio(req, channel); return true; }
+  if (action === "recent") { handleRecent(req, channel); return true; }
+  if (action === "viewer") { handleViewer(req, channel); return true; }
 
-  const p0 = req.payload && req.payload[0];
-  const g = p0 && p0.getReq;
-  if (!g) { log("DL ALLOW no-getReq cmdType=" + req.cmdType); return true; }
+  const p0 = payloadFirst(req);
+  let g = readFirst(p0, ["getReq", "get_req"]);
+  if (!g && p0 && typeof p0 === "object") {
+    const direct = readFirst(p0, ["triggerType", "trigger_type", "downloadType", "download_type", "filePath", "file_path"]);
+    if (direct !== undefined) g = p0;
+  }
+  if (!g || typeof g !== "object") {
+    bumpDiag("noGetReq", "cmdType=" + rawText(req.cmdType));
+    log("DIAG no-getReq cmdType=" + rawText(req.cmdType));
+    log("DL ALLOW no-getReq cmdType=" + rawText(req.cmdType));
+    return true;
+  }
 
-  const d = decide(g, channel);
+  const norm = classifyDownload(g);
+  noteDownloadDiagnostics(norm);
+  let d = decide(norm, channel);
+  const viewer = matchViewer(norm, d);
+  let countThis = true;
+  let countAsManual = norm.trigger === "manual";
+  if (viewer && viewer.action === "open") {
+    d = { allow: true, why: "viewer-open" };
+    countAsManual = true;
+  } else if (viewer && viewer.action === "followup") {
+    d = { allow: true, why: "viewer-open-followup" };
+    countThis = false;
+    countAsManual = false;
+  }
   const kind = kindOf(g);
-  stats[d.allow ? "allowed" : "blocked"]++;
-  if (Number(g.triggerType) === 0) stats.manual++;
-  stats.byReason[d.why] = (stats.byReason[d.why] || 0) + 1;
-  stats.last = {
-    at: Date.now(), allow: d.allow, why: d.why, mode: cfg.mode, kind,
-    trigger: Number(g.triggerType), downloadType: Number(g.downloadType),
-    chatType: Number(g.chatType), peer: String(g.peerUid == null ? "" : g.peerUid),
-    base: path.basename(String(g.filePath || "")),
-  };
-  recordHistory(d, kind, g);
+  if (countThis) {
+    stats[d.allow ? "allowed" : "blocked"]++;
+    if (countAsManual) stats.manual++;
+    stats.byReason[d.why] = (stats.byReason[d.why] || 0) + 1;
+    stats.last = {
+      at: Date.now(), allow: d.allow, why: d.why, mode: cfg.mode, kind,
+      trigger: norm.triggerNum, triggerKind: norm.trigger,
+      downloadType: norm.dlNum, mediaKind: norm.mediaKind,
+      chatType: norm.chatNum, chatKind: norm.chatKind,
+      peer: norm.peer,
+      base: path.basename(norm.filePath),
+    };
+    recordHistory(d, kind, norm, countAsManual);
+  }
   const line = "DL " + (d.allow ? "ALLOW" : "BLOCK") +
     " mode=" + cfg.mode + " why=" + d.why + " kind=" + kind +
-    " trigger=" + g.triggerType + " downSrc=" + g.downSourceType +
-    " chatType=" + g.chatType + " dlType=" + g.downloadType +
-    " peer=" + g.peerUid + " msg=" + g.msgId + " elem=" + g.elementId +
-    " path=" + g.filePath;
+    " trigger=" + logNum(norm.rawTrigger, norm.triggerNum) +
+    " downSrc=" + logNum(norm.rawDownSrc, norm.downSrcNum) +
+    " chatType=" + logNum(norm.rawChat, norm.chatNum) +
+    " dlType=" + logNum(norm.rawDl, norm.dlNum) +
+    " peer=" + norm.peer + " msg=" + norm.msgId + " elem=" + norm.elementId +
+    " path=" + norm.filePath;
   log(line);
   return d.allow;
 }
@@ -491,13 +972,16 @@ function install() {
   const origEmit = ipcMain.emit;
   ipcMain.emit = function (channel, ...args) {
     let allow = true;
-    try { allow = handle(channel, args); } catch (e) { try { log("ERR handle " + e.stack); } catch (_) {} }
+    try { allow = handle(channel, args); } catch (e) {
+      try { bumpDiag("handleErrors", "handle: " + (e && e.message ? e.message : "error")); log("ERR handle " + e.stack); } catch (_) {}
+    }
     if (allow === false) return undefined;
     return origEmit.apply(this, [channel, ...args]);
   };
   try { Object.defineProperty(ipcMain, FLAG, { value: true, enumerable: false }); } catch (e) { ipcMain[FLAG] = true; }
   loadConfig(true);
   initHistory();
+  initDiagLedger();
   log("=== qq_lazy_media v" + VERSION + " installed pid=" + process.pid + " electron=" + process.versions.electron + " node=" + process.versions.node + " dataDir=" + DATA_DIR + " mode=" + cfg.mode + " ===");
   registerSettingsIpc(ipcMain);
 }

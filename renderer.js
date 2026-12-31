@@ -1,8 +1,8 @@
-// qq_lazy_media renderer v1.2.1
+// qq_lazy_media renderer v1.3.1
 // In-QQ settings view for LiteLoaderQQNT: exported onSettingWindowCreated(view).
 // Talks to the main process only through window.qqLazyMedia (see preload.js).
 
-const VERSION = "1.2.1";
+const VERSION = "1.3.1";
 
 const MODES = [
   { id: "follow", name: "仅当前群", tag: "实验", desc: "当前群的自动请求全部放行；本版 QQ 多在打开群时才发请求，拦截收益有限" },
@@ -81,6 +81,11 @@ const CSS = `
 .qlm-switch input:checked + .qlm-slider::before { transform: translateX(20px); }
 .qlm-btn { border: 1px solid var(--qlm-border); background: transparent; color: var(--qlm-text); border-radius: 8px; padding: 7px 14px; font-size: 13px; cursor: pointer; font-family: inherit; transition: all .15s; white-space: nowrap; }
 .qlm-btn:hover { border-color: var(--qlm-accent); color: var(--qlm-accent); background: var(--qlm-accent-soft); }
+.qlm-btn.danger { border-color: rgba(226,80,74,.7); color: #e2504a; background: rgba(226,80,74,.08); }
+.qlm-btn[disabled] { opacity: .5; cursor: default; }
+.qlm-btn-row { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.qlm-diag-row { display: flex; align-items: flex-start; gap: 10px; }
+.qlm-diag-row .qlm-last { flex: 1; min-width: 0; }
 .qlm-body { display: grid; grid-template-columns: 1fr; }
 .qlm-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 12px; }
 .qlm-stat { border: 1px solid var(--qlm-border); border-radius: 11px; padding: 10px 12px; }
@@ -138,6 +143,10 @@ function fmtDate(ms) {
 
 function reasonLabel(why) {
   const w = String(why || "");
+  if (w.startsWith("follow_thumb-unknown-downloadType")) return "未识别的下载类型，已放行并留痕";
+  if (w.startsWith("thumb-unknown-downloadType")) return "未识别的下载类型，已放行并留痕";
+  if (w.startsWith("unknown-chatType")) return "未识别的会话类型，已放行并留痕";
+  if (w.startsWith("unknown-trigger")) return "未识别的触发类型，已放行并留痕";
   if (w.startsWith("follow-block-not-current")) return "非当前会话的自动请求";
   if (w === "follow-auto-current") return "当前会话自动加载";
   if (w === "strict-block-auto") return "严格模式拦截自动请求";
@@ -145,18 +154,19 @@ function reasonLabel(why) {
   if (w === "thumb-block-original") return "缩略图模式拦下自动原图";
   if (w === "follow_thumb-current-thumb") return "当前会话缩略图自动加载";
   if (w === "follow_thumb-block-original") return "当前会话自动原图被拦";
+  if (w === "viewer-open") return "查看器点开，按手动放行";
+  if (w === "viewer-open-followup") return "查看器同一次点开的后续请求（不重复计数）";
   if (w === "manual") return "手动点开放行";
   if (w === "off") return "关闭模式放行";
   if (w.startsWith("not-group")) return "非群聊放行";
-  if (w.startsWith("unknown-trigger")) return "其他触发放行";
   return w || "未知原因";
 }
 
-function dlLabel(n) {
-  const v = Number(n);
+function dlLabel(v) {
   if (v === 1) return "原图";
   if (v === 2) return "缩略图";
-  return "类型 " + n;
+  if (v === null || v === undefined) return "下载类型未识别";
+  return "类型 " + v;
 }
 
 function kindLabel(k) {
@@ -258,6 +268,23 @@ export function onSettingWindowCreated(view) {
   openBtn.type = "button";
   rowData.appendChild(openBtn);
   cardLog.appendChild(rowData);
+
+  const rowClean = el("div", "qlm-row");
+  const rowCleanMain = el("div", "qlm-row-main");
+  rowCleanMain.appendChild(el("div", "qlm-row-title", "清理本地数据"));
+  rowCleanMain.appendChild(el("div", "qlm-row-desc", "清空日志只删日志文件；清零历史累计只重置计数，两者互不影响。都需要连点两次确认。"));
+  rowClean.appendChild(rowCleanMain);
+  const cleanBtns = el("div", "qlm-btn-row");
+  const clearLogsBtn = el("button", "qlm-btn", "清空日志");
+  clearLogsBtn.type = "button";
+  clearLogsBtn.id = "qlm-clear-logs";
+  const resetHistoryBtn = el("button", "qlm-btn", "清零历史累计");
+  resetHistoryBtn.type = "button";
+  resetHistoryBtn.id = "qlm-reset-history";
+  cleanBtns.appendChild(clearLogsBtn);
+  cleanBtns.appendChild(resetHistoryBtn);
+  rowClean.appendChild(cleanBtns);
+  cardLog.appendChild(rowClean);
   root.appendChild(cardLog);
 
   // ---- 历史累计（v1.2.0：跨重启保留）
@@ -317,6 +344,15 @@ export function onSettingWindowCreated(view) {
   const lastEl = el("div", "qlm-last", "本次启动还没有处理过图片下载请求");
   lastEl.id = "qlm-last";
   cardStatus.appendChild(lastEl);
+  const diagRow = el("div", "qlm-diag-row");
+  const diagEl = el("div", "qlm-last", "兼容诊断：尚未检查");
+  diagEl.id = "qlm-diag";
+  const copyDiagBtn = el("button", "qlm-btn", "复制脱敏诊断");
+  copyDiagBtn.type = "button";
+  copyDiagBtn.id = "qlm-copy-diag";
+  diagRow.appendChild(diagEl);
+  diagRow.appendChild(copyDiagBtn);
+  cardStatus.appendChild(diagRow);
   root.appendChild(cardStatus);
 
   // ---- 说明
@@ -326,6 +362,8 @@ export function onSettingWindowCreated(view) {
   const notes = [
     ["手动点开大图永远放行", "（triggerType=0），私聊也不受影响。"],
     ["自动请求靠 triggerType=1 识别", "：缩略图是 downloadType=2，原图是 1。"],
+    ["双击缩略图打开查看器时", "插件会把紧随其后的第一条原图请求认作手动查看并直接放行，不用等第二次请求。"],
+    ["未知字段或枚举默认放行并计入兼容诊断", "，不按 QQ 版本号硬编码，也不乱拦新请求。"],
     ["「当前群」由切群的 enterOrExitAio / changeRecentContacPeerUid 实时识别", "，刚切走群的残留请求会被拦下。"],
     ["部分小图或表情会由 QQ 存进 Ori 目录", "，判定以日志里的 dlType 为准，不是漏拦。"],
   ];
@@ -369,6 +407,43 @@ export function onSettingWindowCreated(view) {
 
   let state = null;
   let busy = false;
+
+  const DIAG_LABELS = [
+    ["unknownTrigger", "触发类型未知"],
+    ["unknownChatType", "会话类型未知"],
+    ["unknownDownloadType", "下载类型未知"],
+    ["aioUnknownOption", "切群选项未知"],
+    ["aioMalformed", "切群事件缺字段"],
+    ["recentMalformed", "最近会话缺字段"],
+    ["viewerMalformed", "查看器信息缺失"],
+    ["noGetReq", "下载请求缺参数"],
+    ["handleErrors", "处理异常"],
+  ];
+
+  function diagParts(obj) {
+    const d = obj || {};
+    const parts = [];
+    for (const [key, label] of DIAG_LABELS) {
+      const v = Number(d[key]) || 0;
+      if (v > 0) parts.push(label + " " + fmtNum(v));
+    }
+    return parts;
+  }
+
+  function renderDiag(diag, lifetime) {
+    const cur = diagParts(diag);
+    const life = lifetime && typeof lifetime === "object" ? lifetime : null;
+    const cum = life ? diagParts(life.counts) : [];
+    let text = "兼容诊断：本次" + (cur.length
+      ? "遇到未知或异常 " + cur.join(" · ")
+      : "未遇到未知字段或处理异常");
+    if (life && cum.length) {
+      text += " ｜ 累计 " + cum.join(" · ");
+      const since = Number(life.since) || 0;
+      if (since) text += "（自 " + fmtDate(since) + " 起）";
+    }
+    diagEl.textContent = text;
+  }
 
   function renderActive(s) {
     let list = [];
@@ -452,6 +527,7 @@ export function onSettingWindowCreated(view) {
     }
     renderActive(s);
     renderLast(st.last);
+    renderDiag(st.diag, s.diagLifetime);
     footVer.textContent = "qq_lazy_media v" + (s.version || VERSION);
     footData.textContent = "数据目录：" + (s.dataDir || "-");
   }
@@ -520,6 +596,98 @@ export function onSettingWindowCreated(view) {
       showToast("打开目录失败：" + ((e && e.message) || e));
     }
   });
+
+  // ---- v1.3.1: redacted diagnostics copy
+  async function copyText(text) {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch (e) {}
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.left = "-9999px";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      return !!ok;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  copyDiagBtn.addEventListener("click", async () => {
+    if (typeof api.exportDiag !== "function") {
+      showToast("插件刚更新，重启 QQ 后再试");
+      return;
+    }
+    try {
+      const res = await api.exportDiag();
+      if (!res || !res.ok || !res.text) throw new Error((res && res.error) || "没有诊断内容");
+      const ok = await copyText(res.text);
+      showToast(ok ? "已复制脱敏诊断到剪贴板" : "复制失败，请再点一次试试");
+    } catch (e) {
+      showToast("导出诊断失败：" + ((e && e.message) || e));
+    }
+  });
+
+  // ---- v1.3.1: two-step maintenance buttons (clear logs / reset history)
+  let maintBusy = false;
+  function bindDanger(btn, idleText, confirmText, run) {
+    let timer = null;
+    btn.addEventListener("click", async () => {
+      if (maintBusy || btn.disabled) return;
+      if (btn.getAttribute("data-armed") !== "1") {
+        btn.setAttribute("data-armed", "1");
+        btn.classList.add("danger");
+        btn.textContent = confirmText;
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+          btn.removeAttribute("data-armed");
+          btn.classList.remove("danger");
+          btn.textContent = idleText;
+          timer = null;
+        }, 4000);
+        return;
+      }
+      if (timer) { clearTimeout(timer); timer = null; }
+      btn.removeAttribute("data-armed");
+      btn.classList.remove("danger");
+      btn.textContent = idleText;
+      if (typeof run !== "function" || (run.check && !run.check())) {
+        showToast("插件刚更新，重启 QQ 后再试");
+        return;
+      }
+      maintBusy = true;
+      clearLogsBtn.disabled = true;
+      resetHistoryBtn.disabled = true;
+      try {
+        const next = await run.call();
+        if (next && next.error) showToast("操作失败：" + next.error);
+        else showToast(run.doneText || "已完成");
+        if (next) apply(next);
+      } catch (e) {
+        showToast("操作失败：" + ((e && e.message) || e));
+        refresh(false);
+      } finally {
+        maintBusy = false;
+        clearLogsBtn.disabled = false;
+        resetHistoryBtn.disabled = false;
+      }
+    });
+  }
+  function makeMaintenance(method, doneText) {
+    const wrapped = () => api[method]();
+    wrapped.doneText = doneText;
+    wrapped.check = () => typeof api[method] === "function";
+    return wrapped;
+  }
+  bindDanger(clearLogsBtn, "清空日志", "再点一次确认清空", makeMaintenance("clearLogs", "日志已清空"));
+  bindDanger(resetHistoryBtn, "清零历史累计", "再点一次确认清零", makeMaintenance("resetHistory", "历史累计已清零"));
 
   refresh(true);
   const timer = setInterval(() => {
