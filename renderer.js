@@ -1,8 +1,9 @@
-// qq_lazy_media renderer v1.3.1
+// qq_lazy_media renderer v1.4.2
 // In-QQ settings view for LiteLoaderQQNT: exported onSettingWindowCreated(view).
 // Talks to the main process only through window.qqLazyMedia (see preload.js).
 
-const VERSION = "1.3.1";
+const VERSION = "1.4.2";
+const HOMEPAGE_URL = "https://github.com/wg96644364/qq_lazy_media";
 
 const MODES = [
   { id: "follow", name: "仅当前群", tag: "实验", desc: "当前群的自动请求全部放行；本版 QQ 多在打开群时才发请求，拦截收益有限" },
@@ -84,6 +85,18 @@ const CSS = `
 .qlm-btn.danger { border-color: rgba(226,80,74,.7); color: #e2504a; background: rgba(226,80,74,.08); }
 .qlm-btn[disabled] { opacity: .5; cursor: default; }
 .qlm-btn-row { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.qlm-input, .qlm-select { border: 1px solid var(--qlm-border); background: transparent; color: var(--qlm-text); border-radius: 8px; padding: 6px 10px; font-size: 13px; font-family: inherit; }
+.qlm-select { cursor: pointer; }
+.qlm-select:disabled, .qlm-input:disabled { opacity: .5; cursor: default; }
+.qlm-explain { font-size: 12.5px; color: var(--qlm-sub); line-height: 1.65; margin: 0 0 10px; }
+.qlm-group-list { margin: 0; }
+.qlm-group-row { display: flex; align-items: center; gap: 10px; padding: 8px 0; flex-wrap: wrap; }
+.qlm-group-row + .qlm-group-row { border-top: 1px solid var(--qlm-border); }
+.qlm-group-peer { flex: 1; min-width: 150px; font-size: 13px; font-weight: 600; font-family: Consolas, "Cascadia Code", monospace; word-break: break-all; }
+.qlm-group-meta { font-weight: 400; color: var(--qlm-sub); font-family: inherit; font-size: 11.5px; margin-left: 6px; }
+.qlm-group-empty { font-size: 12.5px; color: var(--qlm-sub); padding: 2px 0 8px; }
+.qlm-group-add { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 10px; padding-top: 12px; border-top: 1px solid var(--qlm-border); }
+.qlm-group-add .qlm-input { flex: 1; min-width: 180px; }
 .qlm-diag-row { display: flex; align-items: flex-start; gap: 10px; }
 .qlm-diag-row .qlm-last { flex: 1; min-width: 0; }
 .qlm-body { display: grid; grid-template-columns: 1fr; }
@@ -107,6 +120,9 @@ const CSS = `
 .qlm-notes ul { margin: 0; padding-left: 18px; color: var(--qlm-sub); font-size: 12.5px; line-height: 1.8; }
 .qlm-notes li b { color: var(--qlm-text); font-weight: 600; }
 .qlm-foot { display: flex; justify-content: space-between; gap: 10px; color: var(--qlm-sub); font-size: 11.5px; padding: 4px 4px 0; word-break: break-all; flex-wrap: wrap; }
+.qlm-version-link { color: inherit; text-decoration: none; cursor: pointer; border-bottom: 1px dashed transparent; transition: color .15s ease, border-color .15s ease; }
+.qlm-version-link:hover { color: var(--qlm-accent); border-bottom-color: var(--qlm-accent); }
+.qlm-version-link:focus-visible { outline: 2px solid var(--qlm-accent); outline-offset: 2px; border-radius: 4px; }
 .qlm-toast { position: fixed; left: 50%; bottom: 30px; transform: translateX(-50%); background: #1f2937; color: #fff; padding: 8px 16px; border-radius: 10px; font-size: 13px; box-shadow: 0 8px 24px rgba(0,0,0,.3); opacity: 0; pointer-events: none; transition: opacity .2s; z-index: 9999; max-width: 80vw; }
 .qlm-toast.show { opacity: .96; }
 .qlm-warn { padding: 14px 16px; border-radius: 12px; border: 1px solid rgba(226,80,74,.45); background: rgba(226,80,74,.08); color: var(--qlm-text); font-size: 13px; line-height: 1.7; }
@@ -145,8 +161,15 @@ function reasonLabel(why) {
   const w = String(why || "");
   if (w.startsWith("follow_thumb-unknown-downloadType")) return "未识别的下载类型，已放行并留痕";
   if (w.startsWith("thumb-unknown-downloadType")) return "未识别的下载类型，已放行并留痕";
+  if (w.startsWith("group-thumb-unknown-downloadType")) return "分群规则：未识别的下载类型，已放行并留痕";
   if (w.startsWith("unknown-chatType")) return "未识别的会话类型，已放行并留痕";
   if (w.startsWith("unknown-trigger")) return "未识别的触发类型，已放行并留痕";
+  if (w === "group-off") return "分群规则：此群放行全部";
+  if (w === "group-strict-block-auto") return "分群规则：此群严格拦截自动请求";
+  if (w === "group-thumb-auto-allowed") return "分群规则：此群缩略图自动加载";
+  if (w === "group-thumb-block-original") return "分群规则：此群自动原图被拦";
+  if (w.startsWith("exempt-emoji")) return "表情类型已放行";
+  if (w.startsWith("exempt-gif")) return "GIF 类型已放行";
   if (w.startsWith("follow-block-not-current")) return "非当前会话的自动请求";
   if (w === "follow-auto-current") return "当前会话自动加载";
   if (w === "strict-block-auto") return "严格模式拦截自动请求";
@@ -239,6 +262,70 @@ export function onSettingWindowCreated(view) {
   }
   cardMode.appendChild(modeWrap);
   root.appendChild(cardMode);
+
+  // ---- 分群覆盖规则（v1.4.0）
+  const cardGroups = el("div", "qlm-card");
+  const headGroups = el("div", "qlm-card-head");
+  headGroups.appendChild(el("div", "qlm-card-title", "分群覆盖规则"));
+  headGroups.appendChild(el("div", "qlm-card-hint", "指定群不再跟随全局模式"));
+  cardGroups.appendChild(headGroups);
+  cardGroups.appendChild(el("div", "qlm-explain", "给个别群设例外：放行全部、仅缩略图或严格拦截。分群规则优先于全局模式（全局「关闭 / 观察」仍是全部放行）；私聊、手动点开与未知字段不受影响。"));
+  const groupsList = el("div", "qlm-group-list");
+  groupsList.id = "qlm-groups-list";
+  cardGroups.appendChild(groupsList);
+  const groupAdd = el("div", "qlm-group-add");
+  const groupPeerInput = document.createElement("input");
+  groupPeerInput.type = "text";
+  groupPeerInput.className = "qlm-input";
+  groupPeerInput.id = "qlm-group-peer-input";
+  groupPeerInput.placeholder = "输入群号 / 会话 ID";
+  groupPeerInput.setAttribute("aria-label", "群号或会话 ID");
+  const groupAddSelect = document.createElement("select");
+  groupAddSelect.className = "qlm-select";
+  groupAddSelect.id = "qlm-group-add-mode";
+  for (const [val, label] of [["thumb", "仅缩略图"], ["strict", "严格拦截"], ["off", "放行全部"]]) {
+    const o = document.createElement("option");
+    o.value = val;
+    o.textContent = label;
+    groupAddSelect.appendChild(o);
+  }
+  groupAddSelect.value = "thumb";
+  const groupAddBtn = el("button", "qlm-btn", "添加规则");
+  groupAddBtn.type = "button";
+  groupAddBtn.id = "qlm-group-add-btn";
+  groupAdd.appendChild(groupPeerInput);
+  groupAdd.appendChild(groupAddSelect);
+  groupAdd.appendChild(groupAddBtn);
+  cardGroups.appendChild(groupAdd);
+  root.appendChild(cardGroups);
+
+  // ---- 类型放行（v1.4.0）
+  const cardType = el("div", "qlm-card");
+  const headType = el("div", "qlm-card-head");
+  headType.appendChild(el("div", "qlm-card-title", "类型放行"));
+  headType.appendChild(el("div", "qlm-card-hint", "不按大小 · 只按可靠类型"));
+  cardType.appendChild(headType);
+  cardType.appendChild(el("div", "qlm-explain", "自动下载请求里没有文件大小，无法在下载前按 KB 判断。这里只按可靠的文件类型豁免：勾选后，该类的自动缩略图和原图都不受全局模式拦截（私聊、手动点开照常放行；分群规则内的群仍按分群规则）。"));
+  function exemptRow(id, title, desc) {
+    const row = el("div", "qlm-row");
+    const main = el("div", "qlm-row-main");
+    main.appendChild(el("div", "qlm-row-title", title));
+    main.appendChild(el("div", "qlm-row-desc", desc));
+    row.appendChild(main);
+    const label = el("label", "qlm-switch");
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.id = id;
+    label.appendChild(input);
+    label.appendChild(el("span", "qlm-slider"));
+    row.appendChild(label);
+    return { row, input };
+  }
+  const emojiExempt = exemptRow("qlm-exempt-emoji", "表情（含原图）", "QQ 存进 Emoji 目录的表情：自动缩略图与原图都放行");
+  const gifExempt = exemptRow("qlm-exempt-gif", "GIF 动图（含原图）", "路径以 .gif 结尾的动图：自动缩略图与原图都放行");
+  cardType.appendChild(emojiExempt.row);
+  cardType.appendChild(gifExempt.row);
+  root.appendChild(cardType);
 
   // ---- 日志与数据
   const cardLog = el("div", "qlm-card");
@@ -363,6 +450,8 @@ export function onSettingWindowCreated(view) {
     ["手动点开大图永远放行", "（triggerType=0），私聊也不受影响。"],
     ["自动请求靠 triggerType=1 识别", "：缩略图是 downloadType=2，原图是 1。"],
     ["双击缩略图打开查看器时", "插件会把紧随其后的第一条原图请求认作手动查看并直接放行，不用等第二次请求。"],
+    ["分群覆盖规则优先于全局模式", "：给某个群设了放行全部 / 仅缩略图 / 严格拦截后，该群的自动请求只按分群规则判断；全局「关闭 / 观察」仍是全部放行。"],
+    ["类型放行无法按文件大小判断", "：自动请求不带文件大小，只按 Emoji 目录与 .gif 扩展名做可靠豁免；分群规则优先于类型放行。"],
     ["未知字段或枚举默认放行并计入兼容诊断", "，不按 QQ 版本号硬编码，也不乱拦新请求。"],
     ["「当前群」由切群的 enterOrExitAio / changeRecentContacPeerUid 实时识别", "，刚切走群的残留请求会被拦下。"],
     ["部分小图或表情会由 QQ 存进 Ori 目录", "，判定以日志里的 dlType 为准，不是漏拦。"],
@@ -379,8 +468,12 @@ export function onSettingWindowCreated(view) {
   root.appendChild(cardNotes);
 
   const foot = el("div", "qlm-foot");
-  const footVer = el("span", "", "qq_lazy_media v" + VERSION);
+  const footVer = el("a", "qlm-version-link", "qq_lazy_media v" + VERSION + " ↗");
   footVer.id = "qlm-foot-ver";
+  footVer.href = HOMEPAGE_URL;
+  footVer.target = "_blank";
+  footVer.rel = "noopener noreferrer";
+  footVer.title = "打开项目主页：" + HOMEPAGE_URL;
   const footData = el("span", "", "数据目录：-");
   footData.id = "qlm-foot-data";
   foot.appendChild(footVer);
@@ -407,6 +500,8 @@ export function onSettingWindowCreated(view) {
 
   let state = null;
   let busy = false;
+  let groupsBusy = false;
+  let groupsSig = "";
 
   const DIAG_LABELS = [
     ["unknownTrigger", "触发类型未知"],
@@ -487,6 +582,88 @@ export function onSettingWindowCreated(view) {
     lastEl.appendChild(document.createTextNode(txt));
   }
 
+  const GROUP_MODE_LABELS = { off: "放行全部", thumb: "仅缩略图", strict: "严格拦截" };
+
+  function renderGroups(s) {
+    const overrides = (s.groupOverrides && typeof s.groupOverrides === "object") ? s.groupOverrides : {};
+    const recent = Array.isArray(s.recentGroups) ? s.recentGroups : [];
+    const recentByPeer = {};
+    for (const r of recent) {
+      if (r && r.peer) recentByPeer[String(r.peer)] = r;
+    }
+    const peers = [];
+    for (const p of Object.keys(overrides)) peers.push(p);
+    for (const p of Object.keys(recentByPeer)) if (!peers.includes(p)) peers.push(p);
+    const sig = JSON.stringify({ overrides, peers });
+    if (sig === groupsSig) return;
+    groupsSig = sig;
+    groupsList.textContent = "";
+
+    // Existing rules first (sorted by peer), then recently seen groups by activity.
+    peers.sort((a, b) => {
+      const ao = Object.prototype.hasOwnProperty.call(overrides, a);
+      const bo = Object.prototype.hasOwnProperty.call(overrides, b);
+      if (ao !== bo) return ao ? -1 : 1;
+      if (ao && bo) return a.localeCompare(b);
+      return (recentByPeer[b].at || 0) - (recentByPeer[a].at || 0);
+    });
+    if (!peers.length) {
+      groupsList.appendChild(el("div", "qlm-group-empty", "还没有可设置的群：在 QQ 里收发几条群消息，或在上方手动输入群号添加。"));
+      return;
+    }
+    for (const peer of peers) {
+      const rr = recentByPeer[peer];
+      const row = el("div", "qlm-group-row");
+      const info = el("div", "qlm-group-peer", "群 " + peer);
+      if (rr) {
+        info.appendChild(el("span", "qlm-group-meta", "本次启动见过 " + fmtNum(rr.count) + " 次" + (rr.at ? " · " + fmtClock(rr.at) : "")));
+      } else {
+        info.appendChild(el("span", "qlm-group-meta", "已保存的规则"));
+      }
+      row.appendChild(info);
+      const sel = document.createElement("select");
+      sel.className = "qlm-select";
+      sel.setAttribute("aria-label", "群 " + peer + " 的覆盖规则");
+      for (const [val, label] of [["", "跟随全局"], ["off", "放行全部"], ["thumb", "仅缩略图"], ["strict", "严格拦截"]]) {
+        const o = document.createElement("option");
+        o.value = val;
+        o.textContent = label;
+        sel.appendChild(o);
+      }
+      sel.value = overrides[peer] || "";
+      sel.addEventListener("change", async () => {
+        const prev = (state && state.groupOverrides && state.groupOverrides[peer]) || "";
+        if (groupsBusy) { sel.value = prev; return; }
+        if (typeof api.setGroupOverride !== "function") {
+          showToast("插件刚更新，重启 QQ 后再试");
+          sel.value = prev;
+          return;
+        }
+        groupsBusy = true;
+        try {
+          const next = await api.setGroupOverride(peer, sel.value);
+          if (next && next.error) {
+            showToast("分群规则保存失败：" + next.error);
+            sel.value = prev;
+          } else {
+            showToast(sel.value
+              ? "群 " + peer + " 已设为「" + (GROUP_MODE_LABELS[sel.value] || sel.value) + "」"
+              : "群 " + peer + " 已恢复跟随全局");
+          }
+          if (next) apply(next);
+        } catch (e) {
+          showToast("分群规则保存失败：" + ((e && e.message) || e));
+          sel.value = prev;
+          refresh(false);
+        } finally {
+          groupsBusy = false;
+        }
+      });
+      row.appendChild(sel);
+      groupsList.appendChild(row);
+    }
+  }
+
   function apply(s) {
     if (!s || typeof s !== "object") return;
     state = s;
@@ -528,7 +705,11 @@ export function onSettingWindowCreated(view) {
     renderActive(s);
     renderLast(st.last);
     renderDiag(st.diag, s.diagLifetime);
-    footVer.textContent = "qq_lazy_media v" + (s.version || VERSION);
+    const te = s.typeExempt || {};
+    if (emojiExempt.input.checked !== !!te.emoji) emojiExempt.input.checked = !!te.emoji;
+    if (gifExempt.input.checked !== !!te.gif) gifExempt.input.checked = !!te.gif;
+    renderGroups(s);
+    footVer.textContent = "qq_lazy_media v" + (s.version || VERSION) + " ↗";
     footData.textContent = "数据目录：" + (s.dataDir || "-");
   }
 
@@ -584,6 +765,73 @@ export function onSettingWindowCreated(view) {
     }
   });
 
+  // ---- v1.4.0: type exemptions
+  function bindExempt(input, key, label) {
+    input.addEventListener("change", async () => {
+      const prev = !!(state && state.typeExempt && state.typeExempt[key]);
+      if (groupsBusy) { input.checked = prev; return; }
+      if (typeof api.setTypeExempt !== "function") {
+        showToast("插件刚更新，重启 QQ 后再试");
+        input.checked = prev;
+        return;
+      }
+      const want = input.checked;
+      groupsBusy = true;
+      try {
+        const next = await api.setTypeExempt(key, want);
+        if (next && next.error) {
+          showToast("类型放行保存失败：" + next.error);
+          input.checked = prev;
+        } else {
+          showToast(want ? (label + " 已自动放行（含原图）") : (label + " 已恢复按全局模式拦截"));
+        }
+        if (next) apply(next);
+      } catch (e) {
+        showToast("类型放行保存失败：" + ((e && e.message) || e));
+        input.checked = prev;
+        refresh(false);
+      } finally {
+        groupsBusy = false;
+      }
+    });
+  }
+  bindExempt(emojiExempt.input, "emoji", "表情");
+  bindExempt(gifExempt.input, "gif", "GIF 动图");
+
+  // ---- v1.4.0: add a group override manually
+  groupAddBtn.addEventListener("click", async () => {
+    if (groupsBusy) return;
+    const peer = groupPeerInput.value.trim();
+    if (!peer) {
+      showToast("先填群号或会话 ID");
+      try { groupPeerInput.focus(); } catch (e) {}
+      return;
+    }
+    if (typeof api.setGroupOverride !== "function") {
+      showToast("插件刚更新，重启 QQ 后再试");
+      return;
+    }
+    const mode = groupAddSelect.value;
+    groupsBusy = true;
+    groupAddBtn.disabled = true;
+    try {
+      const next = await api.setGroupOverride(peer, mode);
+      if (next && next.error) {
+        showToast("添加失败：" + next.error);
+      } else {
+        showToast("已为群 " + peer + " 设置「" + (GROUP_MODE_LABELS[mode] || mode) + "」");
+        groupPeerInput.value = "";
+      }
+      if (next) apply(next);
+    } catch (e) {
+      showToast("添加失败：" + ((e && e.message) || e));
+      refresh(false);
+    } finally {
+      groupsBusy = false;
+      groupAddBtn.disabled = false;
+    }
+  });
+
   // ---- open data dir
   openBtn.addEventListener("click", () => {
     try {
@@ -594,6 +842,21 @@ export function onSettingWindowCreated(view) {
       }
     } catch (e) {
       showToast("打开目录失败：" + ((e && e.message) || e));
+    }
+  });
+
+  // ---- v1.4.1: footer version label opens the project homepage in the default browser
+  footVer.addEventListener("click", (e) => {
+    try { e.preventDefault(); } catch (_) {}
+    if (api && typeof api.openHomepage === "function") {
+      Promise.resolve(api.openHomepage()).then((res) => {
+        if (res && res.ok === false) showToast("打开项目主页失败：" + (res.error || "未知错误"));
+      }).catch((err) => {
+        showToast("打开项目主页失败：" + ((err && err.message) || err));
+      });
+    } else {
+      try { window.open(HOMEPAGE_URL, "_blank", "noopener,noreferrer"); }
+      catch (err) { showToast("打开项目主页失败：" + ((err && err.message) || err)); }
     }
   });
 

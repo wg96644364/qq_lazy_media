@@ -1,4 +1,4 @@
-// qq_lazy_media v1.3.1
+// qq_lazy_media v1.4.2
 // QQNT rich-media lazy-loading controller (LiteLoaderQQNT, main process).
 // v1.1.0: adds the in-QQ settings view (renderer.js + preload.js) and a small
 // state IPC for it; decision logic is unchanged from v1.0.0.
@@ -21,6 +21,24 @@
 // triggerType=0 follow-up is passed through without a second count.
 // (2) Lifetime diagnostics ledger in diag.json + redacted export for support.
 // (3) Maintenance IPC: clear logs, reset history totals. Schema stayed 1.
+// v1.4.0: mid-term features. (1) Per-group overrides in config.groupOverrides:
+// each group peerUid may pin one of off / thumb / strict, taking precedence over
+// the global mode for that group's automatic requests (global "off" remains a
+// full pass-through). (2) Type exemptions in config.typeExempt: emoji and/or
+// gif automatic requests bypass blocking in the global policy. Size cannot be
+// used: downloadRichMedia getReq carries no file size and getFileSize is only
+// issued by the viewer after the file is already on disk. Config and history
+// schemas remain backwards compatible (both new fields are optional).
+// v1.4.1: the settings footer version label is a clickable link that opens the
+// project homepage in the default browser via shell.openExternal. No decision
+// or data-format changes.
+// v1.4.2: videos and files are no longer swallowed by the picture policy.
+// A click-to-download for them reaches QQ as downloadRichMedia with
+// triggerType=1 + downloadType=1 and no filePath (kind "other"), the same
+// shape as an automatic original preload, so blocking it made the click do
+// nothing. Group-chat automatic original requests for non-picture media now
+// pass through as "pass-non-picture". Picture/emoji decisions, video
+// thumbnails and the settings/data formats are unchanged.
 //
 // Modes (config.json -> "mode", hot-reloaded by mtime, no QQ restart needed):
 //   off           观察/关闭：全部放行，只记日志
@@ -39,7 +57,8 @@
 const fs = require("fs");
 const path = require("path");
 
-const VERSION = "1.3.1";
+const VERSION = "1.4.2";
+const HOMEPAGE_URL = "https://github.com/wg96644364/qq_lazy_media";
 const PROFILE = process.env.LITELOADERQQNT_PROFILE || "";
 const DATA_DIR = PROFILE ? path.join(PROFILE, "data", "qq_lazy_media") : path.join(__dirname, "data");
 const CONFIG_FILE = path.join(DATA_DIR, "config.json");
@@ -54,6 +73,17 @@ const VIEWER_TTL_MS = 4000;
 const VIEWER_FOLLOWUP_MS = 5000;
 
 const DEFAULT_CONFIG = { mode: "follow_thumb", log: true };
+
+// Per-group overrides are intentionally limited to stable per-group policies;
+// follow / follow_thumb depend on the active chat and are not meaningful as a
+// single group's fixed override.
+const GROUP_OVERRIDE_MODES = ["off", "thumb", "strict"];
+const GROUP_OVERRIDE_ALIASES = {
+  off: "off", observe: "off", pass: "off",
+  thumb: "thumb", thumbnail: "thumb", thumb_only: "thumb", "thumb-only": "thumb",
+  strict: "strict", block_auto: "strict",
+};
+const EXEMPT_KEYS = ["emoji", "gif"];
 
 const MODE_ALIASES = {
   "off": "off",
@@ -92,9 +122,40 @@ function log(line) {
 
 // ---------------------------------------------------------------- config
 
-let cfg = { mode: "follow_thumb", log: true };
+let cfg = { mode: "follow_thumb", log: true, groupOverrides: {}, typeExempt: { emoji: false, gif: false } };
 let cfgMtime = -1;
 let lastCfgError = "";
+
+function normalizeGroupOverrides(raw) {
+  const out = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const k0 of Object.keys(raw)) {
+    if (k0 === "__proto__" || k0 === "constructor" || k0 === "prototype") continue;
+    const peer = String(k0).trim();
+    if (!peer || peer.length > 80) continue;
+    const vRaw = raw[k0];
+    if (typeof vRaw !== "string") continue;
+    const mapped = GROUP_OVERRIDE_ALIASES[vRaw.trim().toLowerCase()] || "";
+    if (mapped) out[peer] = mapped;
+  }
+  return out;
+}
+
+function normalizeTypeExempt(raw) {
+  const out = { emoji: false, gif: false };
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const k of EXEMPT_KEYS) out[k] = raw[k] === true;
+  return out;
+}
+
+function configToDisk(c) {
+  const out = { mode: c.mode, log: c.log !== false };
+  const overrides = normalizeGroupOverrides(c.groupOverrides);
+  if (Object.keys(overrides).length) out.groupOverrides = overrides;
+  const exempt = normalizeTypeExempt(c.typeExempt);
+  if (exempt.emoji || exempt.gif) out.typeExempt = exempt;
+  return out;
+}
 
 function loadConfig(force) {
   let st = null;
@@ -129,7 +190,12 @@ function loadConfig(force) {
   if (rawMode && !mapped) log("CONFIG unknown mode \"" + rawMode + "\" — keeping mode=" + cfg.mode);
   const nextMode = mapped || cfg.mode;
   if (nextMode !== cfg.mode) log("CONFIG mode " + cfg.mode + " -> " + nextMode);
-  cfg = { mode: nextMode, log: nextLog };
+  cfg = {
+    mode: nextMode,
+    log: nextLog,
+    groupOverrides: normalizeGroupOverrides(o.groupOverrides),
+    typeExempt: normalizeTypeExempt(o.typeExempt),
+  };
   return cfg;
 }
 
@@ -137,9 +203,14 @@ function loadConfig(force) {
 // in place and cfgMtime is refreshed so the next downloadRichMedia sees it.
 function saveConfigFromUI(next) {
   const prevMode = cfg.mode;
-  const normalized = { mode: next.mode, log: next.log !== false };
+  const normalized = {
+    mode: next.mode,
+    log: next.log !== false,
+    groupOverrides: normalizeGroupOverrides(next.groupOverrides !== undefined ? next.groupOverrides : cfg.groupOverrides),
+    typeExempt: normalizeTypeExempt(next.typeExempt !== undefined ? next.typeExempt : cfg.typeExempt),
+  };
   try {
-    fs.writeFileSync(CONFIG_FILE, JSON.stringify(normalized, null, 2) + "\r\n", "utf8");
+    fs.writeFileSync(CONFIG_FILE, JSON.stringify(configToDisk(normalized), null, 2) + "\r\n", "utf8");
     cfg = normalized;
     cfgMtime = fs.statSync(CONFIG_FILE).mtimeMs;
     lastCfgError = "";
@@ -251,12 +322,33 @@ function commandAction(cmd) {
 const activeByChannel = new Map();
 let lastActive = null; // most recent { peer, chatType, at, channel }
 
+// Groups observed during this run (enterOrExitAio chatType=2 or automatic group
+// download requests). Only used to populate the settings picker; the actual
+// override rules live in config.json and persist independently.
+const recentGroups = new Map(); // peer -> { peer, at, count }
+function noteGroupPeer(peer) {
+  const p = String(peer || "").trim();
+  if (!p) return;
+  const cur = recentGroups.get(p) || { peer: p, at: 0, count: 0 };
+  cur.at = Date.now();
+  cur.count++;
+  recentGroups.set(p, cur);
+  if (recentGroups.size > 30) {
+    const oldest = Array.from(recentGroups.values()).sort((a, b) => a.at - b.at);
+    while (recentGroups.size > 30 && oldest.length) {
+      const rec = oldest.shift();
+      if (recentGroups.get(rec.peer) === rec) recentGroups.delete(rec.peer);
+    }
+  }
+}
+
 function setActive(channel, peer, chatType, source) {
   if (!peer) return;
   const prev = activeByChannel.get(channel);
   const rec = { peer: String(peer), chatType: chatType == null ? null : Number(chatType), at: Date.now(), channel };
   activeByChannel.set(channel, rec);
   lastActive = rec;
+  if (rec.chatType === 2) noteGroupPeer(rec.peer);
   if (!prev || prev.peer !== rec.peer) {
     log("STATE active peer=" + rec.peer + " chatType=" + rec.chatType + " source=" + source + " channel=" + channel);
   }
@@ -332,10 +424,22 @@ function handleRecent(req, channel) {
 
 // ---------------------------------------------------------------- decision
 
-function decide(norm, channel) {
+function exemptionFor(norm, kind, c) {
+  const te = normalizeTypeExempt(c.typeExempt);
+  if (kind === "emoji" && te.emoji) return "emoji";
+  if (te.gif) {
+    const p = String(norm.filePath || "").split(/[?#]/)[0];
+    if (/\.gif$/i.test(p)) return "gif";
+  }
+  return "";
+}
+
+function decide(norm, channel, kind) {
   const c = loadConfig(false);
   const mode = c.mode;
 
+  // Global "off" stays a full pass-through (emergency/observation switch);
+  // per-group overrides and type exemptions only refine the blocking modes.
   if (mode === "off") return { allow: true, why: "off" };
   if (norm.trigger === "manual") return { allow: true, why: "manual" };
   if (norm.trigger !== "auto") return { allow: true, why: "unknown-trigger-" + norm.unknownTrigger };
@@ -345,25 +449,53 @@ function decide(norm, channel) {
   }
   // From here on: group chat, automatic preload / download (triggerType=1, chatType=2)
 
-  if (mode === "strict") return { allow: false, why: "strict-block-auto" };
-
-  if (mode === "thumb") {
-    if (norm.mediaKind === "thumbnail") return { allow: true, why: "thumb-auto-allowed" };
-    if (norm.mediaKind === "original") return { allow: false, why: "thumb-block-original" };
-    return { allow: true, why: "thumb-unknown-downloadType-" + norm.unknownMedia };
+  // v1.4.2: only pictures (Pic / Emoji storage paths) are governed here.
+  // Video and file originals arrive as downloadType=1 + triggerType=1 with
+  // no filePath even when the user clicks download, so the picture policy
+  // must not decide them; leave them to QQ untouched.
+  if (kind === "other" && norm.mediaKind !== "thumbnail") {
+    return { allow: true, why: "pass-non-picture" };
   }
 
-  // follow / follow_thumb: only the currently active chat may auto-load
-  const act = getActive(channel);
-  if (!act || act.peer !== norm.peer) {
-    return { allow: false, why: "follow-block-not-current" + (act ? " active=" + act.peer : " active=none") };
+  // v1.4.0: explicit per-group override wins over the global mode and over
+  // global type exemptions for that group's automatic requests.
+  const override = c.groupOverrides[norm.peer] || "";
+  if (override === "off") return { allow: true, why: "group-off" };
+  if (override === "strict") return { allow: false, why: "group-strict-block-auto" };
+  if (override === "thumb") {
+    if (norm.mediaKind === "thumbnail") return { allow: true, why: "group-thumb-auto-allowed" };
+    if (norm.mediaKind === "original") return { allow: false, why: "group-thumb-block-original" };
+    return { allow: true, why: "group-thumb-unknown-downloadType-" + norm.unknownMedia };
   }
-  if (mode === "follow_thumb") {
-    if (norm.mediaKind === "thumbnail") return { allow: true, why: "follow_thumb-current-thumb" };
-    if (norm.mediaKind === "original") return { allow: false, why: "follow_thumb-block-original" };
-    return { allow: true, why: "follow_thumb-unknown-downloadType-" + norm.unknownMedia };
+
+  let base;
+  if (mode === "strict") {
+    base = { allow: false, why: "strict-block-auto" };
+  } else if (mode === "thumb") {
+    if (norm.mediaKind === "thumbnail") base = { allow: true, why: "thumb-auto-allowed" };
+    else if (norm.mediaKind === "original") base = { allow: false, why: "thumb-block-original" };
+    else base = { allow: true, why: "thumb-unknown-downloadType-" + norm.unknownMedia };
+  } else {
+    // follow / follow_thumb: only the currently active chat may auto-load
+    const act = getActive(channel);
+    if (!act || act.peer !== norm.peer) {
+      base = { allow: false, why: "follow-block-not-current" + (act ? " active=" + act.peer : " active=none") };
+    } else if (mode === "follow_thumb") {
+      if (norm.mediaKind === "thumbnail") base = { allow: true, why: "follow_thumb-current-thumb" };
+      else if (norm.mediaKind === "original") base = { allow: false, why: "follow_thumb-block-original" };
+      else base = { allow: true, why: "follow_thumb-unknown-downloadType-" + norm.unknownMedia };
+    } else {
+      base = { allow: true, why: "follow-auto-current" };
+    }
   }
-  return { allow: true, why: "follow-auto-current" };
+
+  // v1.4.0 type exemptions: when the global policy would block an automatic
+  // request, exempt types (Emoji storage path / .gif path) are allowed whole.
+  if (!base.allow) {
+    const ex = exemptionFor(norm, kind, c);
+    if (ex) return { allow: true, why: "exempt-" + ex };
+  }
+  return base;
 }
 
 // ---------------------------------------------------------------- IPC tap
@@ -759,6 +891,9 @@ function getState() {
     version: VERSION,
     mode: cfg.mode,
     log: cfg.log,
+    groupOverrides: Object.assign({}, cfg.groupOverrides),
+    typeExempt: normalizeTypeExempt(cfg.typeExempt),
+    recentGroups: Array.from(recentGroups.values()).sort((a, b) => b.at - a.at).map((r) => ({ peer: r.peer, at: r.at, count: r.count })),
     dataDir: DATA_DIR,
     configFile: CONFIG_FILE,
     logFile: LOG_FILE,
@@ -789,7 +924,7 @@ function exportSafeToken(raw) {
 function exportSafeReason(why) {
   let s = String(why == null ? "" : why);
   s = s.replace(/\bactive=[^\s]+/g, "active=<redacted>");
-  const m = /^(unknown-trigger|unknown-chatType|unknown-downloadType|thumb-unknown-downloadType|follow_thumb-unknown-downloadType)-(.+)$/.exec(s);
+  const m = /^(unknown-trigger|unknown-chatType|unknown-downloadType|thumb-unknown-downloadType|follow_thumb-unknown-downloadType|group-thumb-unknown-downloadType)-(.+)$/.exec(s);
   if (m) s = m[1] + "-" + exportSafeToken(m[2]);
   return clipText(s, 80);
 }
@@ -848,6 +983,7 @@ function registerSettingsIpc(ipcMain) {
   const handlers = {
     "qq_lazy_media:get-state": () => getState(),
     "qq_lazy_media:set-mode": (_ev, mode) => {
+      loadConfig(false);
       const m = String(mode == null ? "" : mode).trim();
       if (!["off", "strict", "follow", "thumb", "follow_thumb"].includes(m)) {
         return Object.assign(getState(), { ok: false, error: "unknown mode" });
@@ -856,8 +992,54 @@ function registerSettingsIpc(ipcMain) {
       return Object.assign(getState(), res);
     },
     "qq_lazy_media:set-log": (_ev, enabled) => {
+      loadConfig(false);
       const res = saveConfigFromUI({ mode: cfg.mode, log: !!enabled });
       return Object.assign(getState(), res);
+    },
+    "qq_lazy_media:set-group-override": (_ev, peer, mode) => {
+      loadConfig(false);
+      const p = String(peer == null ? "" : peer).trim();
+      if (!p || p.length > 80 || p === "__proto__" || p === "constructor" || p === "prototype") {
+        return Object.assign(getState(), { ok: false, error: "invalid group peer" });
+      }
+      const m = String(mode == null ? "" : mode).trim().toLowerCase();
+      const next = Object.assign({}, cfg.groupOverrides);
+      if (!m || m === "inherit" || m === "default" || m === "global") {
+        delete next[p];
+        log("CONFIG group override removed peer=" + p);
+      } else if (GROUP_OVERRIDE_MODES.includes(m)) {
+        next[p] = m;
+        log("CONFIG group override peer=" + p + " mode=" + m);
+      } else {
+        return Object.assign(getState(), { ok: false, error: "unknown group override mode" });
+      }
+      const res = saveConfigFromUI({ mode: cfg.mode, log: cfg.log, groupOverrides: next });
+      return Object.assign(getState(), res);
+    },
+    "qq_lazy_media:set-type-exempt": (_ev, key, enabled) => {
+      loadConfig(false);
+      const k = String(key == null ? "" : key).trim().toLowerCase();
+      if (!EXEMPT_KEYS.includes(k)) {
+        return Object.assign(getState(), { ok: false, error: "unknown exempt type" });
+      }
+      const te = normalizeTypeExempt(cfg.typeExempt);
+      te[k] = !!enabled;
+      const res = saveConfigFromUI({ mode: cfg.mode, log: cfg.log, typeExempt: te });
+      return Object.assign(getState(), res);
+    },
+    "qq_lazy_media:open-homepage": () => {
+      try {
+        const { shell } = require("electron");
+        if (!shell || typeof shell.openExternal !== "function") {
+          return { ok: false, error: "shell unavailable" };
+        }
+        Promise.resolve(shell.openExternal(HOMEPAGE_URL)).catch((e) => {
+          try { log("HOMEPAGE open failed: " + ((e && e.message) || e)); } catch (_) {}
+        });
+        return { ok: true, url: HOMEPAGE_URL };
+      } catch (e) {
+        return { ok: false, error: e.message };
+      }
     },
     "qq_lazy_media:export-diag": () => {
       try {
@@ -925,7 +1107,9 @@ function handle(channel, args) {
 
   const norm = classifyDownload(g);
   noteDownloadDiagnostics(norm);
-  let d = decide(norm, channel);
+  const kind = kindOf(g);
+  if (norm.chatKind === "group") noteGroupPeer(norm.peer);
+  let d = decide(norm, channel, kind);
   const viewer = matchViewer(norm, d);
   let countThis = true;
   let countAsManual = norm.trigger === "manual";
@@ -937,7 +1121,6 @@ function handle(channel, args) {
     countThis = false;
     countAsManual = false;
   }
-  const kind = kindOf(g);
   if (countThis) {
     stats[d.allow ? "allowed" : "blocked"]++;
     if (countAsManual) stats.manual++;
